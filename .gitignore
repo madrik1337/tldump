@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.tldump-env
+
+# tldump inputs / outputs / test artifacts — not part of the base
+*.ipa
+Payload/
+out/
+testing/
+main_api.tl
+baseline.tl

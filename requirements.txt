@@ -1,0 +1,11 @@
+# Python runtime dependencies for tldump.
+#
+# External command-line tools are also used, but cannot be installed by pip:
+# - swift-demangle, from a Swift toolchain, for Swift symbol demangling
+# - llvm-nm, from LLVM, only as an optional fallback/debug symbol reader
+#
+# Use ./install_deps.sh on a fresh server to install both these Python packages
+# and the required system/toolchain dependencies in one go.
+
+capstone==5.0.7
+lief==0.17.6
