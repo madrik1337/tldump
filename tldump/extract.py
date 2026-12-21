@@ -1,9 +1,14 @@
 """Stages 0-4b, IDA-free: same logic as the plugin's extract.py, but reading
-the binary via LIEF (`macho.Macho`) + capstone instead of the IDA API.
+the binary via the native `macho.Macho` reader + capstone instead of the IDA API.
+
+Stage 0 (layer) serves both schema sources; stages 1-4b are the legacy
+symbol-driven extraction, used only when the binary has no embedded TLS1
+schema table (see tlschema.py).
 
 Symbol-driven stages (2/3/4b) reuse the exact regexes from the plugin; the
 demangled-name format from `swift-demangle` matches them 1:1 (verified layer 227).
 """
+import functools
 import re
 import capstone
 
@@ -19,9 +24,67 @@ _CS.detail = True
 _LAYER_SYM = "_$s12TelegramCore13SerializationC12currentLayerSuyF"
 
 
+def _objc_imps(m, selector):
+    """IMPs of every ObjC method named `selector` (relative method lists).
+
+    Newer builds strip the Swift export of Serialization.currentLayer(), but
+    the @objc thunk is still reachable through the ObjC metadata:
+    __objc_methname string <- __objc_selrefs pointer <- __objc_methlist entry
+    {i32 name->selref, i32 types, i32 imp}, each relative to its own field.
+    """
+    names = m.section("__objc_methname")
+    selrefs = m.section("__objc_selrefs")
+    methlist = m.section("__objc_methlist")
+    if not (names and selrefs and methlist):
+        return []
+    blob = m.get_bytes(names[0], names[1] - names[0]) or b""
+    needle = selector.encode() + b"\0"
+    pos = blob.find(needle)
+    while pos > 0 and blob[pos - 1] != 0:
+        pos = blob.find(needle, pos + 1)
+    if pos < 0:
+        return []
+    sel_va = names[0] + pos
+    refs = {ea for ea in range(selrefs[0], selrefs[1], 8) if m.ptr(ea) == sel_va}
+    if not refs:
+        return []
+    raw = m.get_bytes(methlist[0], methlist[1] - methlist[0]) or b""
+    out = []
+    for off in range(0, len(raw) - 12, 4):
+        ea = methlist[0] + off
+        rel = int.from_bytes(raw[off:off + 4], "little", signed=True)
+        if ea + rel in refs:
+            imp_rel = int.from_bytes(raw[off + 8:off + 12], "little", signed=True)
+            out.append(ea + 8 + imp_rel)
+    return out
+
+
+def _layer_from_code(m, ea, max_len=None):
+    end = m.func_end(ea)
+    n = max(8, end - ea)
+    code = m.get_bytes(ea, min(n, max_len) if max_len else n)
+    if not code:
+        return None
+    for insn in _CS.disasm(code, ea):
+        if insn.mnemonic in ("mov", "movz"):
+            ops = insn.operands
+            if len(ops) == 2 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
+                v = ops[1].imm & 0xFFFFFFFF
+                if 50 <= v <= 1000:
+                    return v
+        if insn.mnemonic in ("ret", "b", "bl"):
+            break
+    return None
+
+
 def detect_layer(m):
     ea = m.ea_of(_LAYER_SYM)
     if ea is None:
+        # stripped Swift export: go through the @objc `currentLayer` thunk
+        for imp in _objc_imps(m, "currentLayer"):
+            v = _layer_from_code(m, imp, max_len=64)
+            if v is not None:
+                return v
         return None
     end = m.func_end(ea)
     code = m.get_bytes(ea, max(8, end - ea))
@@ -51,20 +114,11 @@ def _rind(m, ea):
         return 0
     ind = v & 1
     t = ea + (v & ~1)
-    return m.q(t) if ind else t
+    return m.ptr(t) if ind else t
 
 
 def _cstr(m, ea):
-    if not ea:
-        return None
-    o = bytearray()
-    for _ in range(512):
-        c = m.get_byte(ea)
-        if not c:
-            break
-        o.append(c)
-        ea += 1
-    return o.decode("utf-8", "replace")
+    return m.cstr(ea) if ea else None
 
 
 def _ctxname(m, ea, depth=0):
@@ -84,7 +138,7 @@ def _symref(m, ea):
         off = m.i32(ea + 1)
         t = ea + 1 + off
         if b == 2:
-            t = m.q(t)
+            t = m.ptr(t)
         return _ctxname(m, t)
     return _cstr(m, ea)
 
@@ -182,10 +236,30 @@ _PARSE_FN_RX = re.compile(r"TelegramApi\.Api\.([\w.]+)\.parse_(\w+)")
 A64 = capstone.arm64
 
 
+def _memo_per_binary(fn):
+    """Cache fn(m, ea, *args) per Macho instance.
+
+    compute_magics / _choose_optional_bits ask for the same bit lists of the
+    same function several times (up to 8 disassemblies per parser before);
+    the results are pure functions of (binary, ea, args).
+    """
+    @functools.wraps(fn)
+    def wrapper(m, ea, *args, **kw):
+        cache = m.__dict__.setdefault("_tldump_memo", {})
+        key = (fn.__name__, ea, args, tuple(sorted(kw.items())))
+        if key not in cache:
+            r = fn(m, ea, *args, **kw)
+            cache[key] = tuple(r) if isinstance(r, list) else r
+        r = cache[key]
+        return list(r) if isinstance(r, tuple) else r
+    return wrapper
+
+
 _COND_BR = ("b.eq", "b.ne", "b.lt", "b.gt", "b.ge", "b.le", "b.hi", "b.lo",
             "b.cs", "b.cc", "b.mi", "b.pl", "cbz", "cbnz", "tbz", "tbnz")
 
 
+@_memo_per_binary
 def parser_bits_cfg(m, pe):
     """Fallback bit extractor for the Optional<Int32> flags pattern, where the
     flags value flows through sxtw/csel into a register the simple dataflow can't
@@ -244,6 +318,7 @@ def parser_bits_cfg(m, pe):
     return [(word_of[r], b) for r, b in order]
 
 
+@_memo_per_binary
 def parser_bits_raw(m, pe, min_bits=2):
     """Return first-seen bit tests for likely parser flag registers.
 
@@ -287,6 +362,7 @@ def parser_bits_raw(m, pe, min_bits=2):
     return [(word_of[r], b) for r, b in order if r in word_of]
 
 
+@_memo_per_binary
 def parser_bits(m, pe, min_bits=2):
     """Disasm a parse_<ctor> and return the ordered list of value-optional flag
     bits as (word, bit): word=0 for the first flags register, 1 for the second
@@ -507,6 +583,7 @@ def _choose_optional_bits(m, ea, toks, parser):
     return None
 
 
+@_memo_per_binary
 def serializer_bits_raw(m, ea, min_bits=2):
     """First-seen tbz/tbnz bits for likely method `flags` registers."""
     end = m.func_end(ea)

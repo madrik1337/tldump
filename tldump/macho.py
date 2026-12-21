@@ -1,15 +1,19 @@
-"""IDA-free Mach-O access: LIEF for section/VA byte reads and a small native
-Mach-O symbol reader.
+"""IDA-free, dependency-free Mach-O access.
+
+A small native reader: load commands, segment/section map, VA byte reads, the
+dyld export trie (LC_DYLD_INFO and the newer LC_DYLD_EXPORTS_TRIE),
+LC_FUNCTION_STARTS, LC_SYMTAB and chained-fixup pointer decoding.
 
 Replaces the ida_bytes / ida_segment / ida_funcs / ida_name / idautils surface
 that extract.py used. arm64 only (Telegram frameworks are single-slice arm64).
+LIEF used to back the byte reads; it was dropped because every 1-byte read went
+through a C++ round-trip (slow) and it has no wheels for new Python versions.
 """
 import bisect
 import os
 import shutil
 import struct
 import subprocess
-import lief
 
 
 def _nm_tool():
@@ -34,12 +38,13 @@ LC_SEGMENT_64 = 0x19
 LC_DYLD_INFO = 0x22
 LC_DYLD_INFO_ONLY = 0x80000022
 LC_FUNCTION_STARTS = 0x26
+LC_DYLD_EXPORTS_TRIE = 0x80000033
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
 N_STAB = 0xE0
 N_TYPE = 0x0E
 N_SECT = 0x0E
 EXPORT_SYMBOL_FLAGS_REEXPORT = 0x08
 EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER = 0x10
-
 
 def _nm_commands(path):
     """Command variants for Darwin nm and llvm-nm on Linux."""
@@ -228,7 +233,82 @@ def _parse_function_starts(buf, dataoff, datasize, image_base=0):
     return out
 
 
-def _read_symbols_native(path):
+
+
+class _LoadCommands:
+    """Everything tldump needs from the Mach-O header, in one pass."""
+
+    def __init__(self, buf, base, endian):
+        if base + 32 > len(buf):
+            raise RuntimeError("truncated Mach-O header")
+        hdr = struct.unpack_from(endian + "IiiIIIII", buf, base)
+        if hdr[1] != CPU_TYPE_ARM64:
+            raise RuntimeError(f"not an arm64 Mach-O (cputype=0x{hdr[1] & 0xFFFFFFFF:x})")
+        ncmds = hdr[4]
+        self.segments = []       # (vmaddr, vmsize, fileoff, filesize, name)
+        self.sections = {}       # sectname -> (va_start, va_end), first one wins
+        self.symtab = None
+        self.export_trie = None  # (fileoff, size)
+        self.function_starts = None
+        self.chained_fixups = None
+        self.text_vmaddr = 0
+        self.text_vmsize = 0
+        cmd_off = base + 32
+        for _ in range(ncmds):
+            if cmd_off + 8 > len(buf):
+                break
+            cmd, cmdsize = struct.unpack_from(endian + "II", buf, cmd_off)
+            if cmd == LC_SEGMENT_64:
+                segname = buf[cmd_off + 8:cmd_off + 24].split(b"\0", 1)[0].decode()
+                vmaddr, vmsize, fileoff, filesize = struct.unpack_from(
+                    endian + "QQQQ", buf, cmd_off + 24)
+                nsects = struct.unpack_from(endian + "I", buf, cmd_off + 64)[0]
+                self.segments.append((vmaddr, vmsize, fileoff, filesize, segname))
+                if segname == "__TEXT":
+                    self.text_vmaddr, self.text_vmsize = vmaddr, vmsize
+                s_off = cmd_off + 72
+                for _s in range(nsects):
+                    sectname = buf[s_off:s_off + 16].split(b"\0", 1)[0].decode()
+                    addr, size = struct.unpack_from(endian + "QQ", buf, s_off + 32)
+                    self.sections.setdefault(sectname, (addr, addr + size))
+                    s_off += 80
+            elif cmd == LC_SYMTAB:
+                self.symtab = struct.unpack_from(endian + "IIII", buf, cmd_off + 8)
+            elif cmd in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY):
+                dyld = struct.unpack_from(endian + "IIIIIIIIII", buf, cmd_off + 8)
+                if dyld[9]:
+                    self.export_trie = (dyld[8], dyld[9])
+            elif cmd == LC_DYLD_EXPORTS_TRIE:
+                # Xcode 13+ / iOS 15+ linkers move the trie out of LC_DYLD_INFO.
+                self.export_trie = struct.unpack_from(endian + "II", buf, cmd_off + 8)
+            elif cmd == LC_FUNCTION_STARTS:
+                self.function_starts = struct.unpack_from(endian + "II", buf, cmd_off + 8)
+            elif cmd == LC_DYLD_CHAINED_FIXUPS:
+                self.chained_fixups = struct.unpack_from(endian + "II", buf, cmd_off + 8)
+            if cmdsize < 8:
+                break
+            cmd_off += cmdsize
+        self.pointer_format = self._pointer_format(buf, base, endian)
+
+    def _pointer_format(self, buf, base, endian):
+        """DYLD_CHAINED_PTR_* of the first fixed-up segment, or None."""
+        if not self.chained_fixups:
+            return None
+        off, size = self.chained_fixups
+        off += base
+        if size < 28 or off + 28 > len(buf):
+            return None
+        starts_offset = struct.unpack_from(endian + "I", buf, off + 4)[0]
+        sio = off + starts_offset
+        seg_count = struct.unpack_from(endian + "I", buf, sio)[0]
+        for i in range(min(seg_count, 64)):
+            seg_off = struct.unpack_from(endian + "I", buf, sio + 4 + 4 * i)[0]
+            if seg_off:
+                return struct.unpack_from(endian + "H", buf, sio + seg_off + 6)[0]
+        return None
+
+
+def _read_symbols_native(buf, base, endian, lc):
     """Fast replacement for `nm`: parse export trie + LC_FUNCTION_STARTS.
 
     The export trie gives the mangled Swift names and addresses. Function-start
@@ -236,86 +316,48 @@ def _read_symbols_native(path):
     tight boundaries, matching the useful part of `nm -n` without paying nm's
     multi-minute expansion cost on Linux.
     """
-    with open(path, "rb") as f:
-        buf = f.read()
-    base, endian = _macho_slice(buf)
-    if base + 32 > len(buf):
-        raise RuntimeError("truncated Mach-O header")
-    hdr = struct.unpack_from(endian + "IiiIIIII", buf, base)
-    ncmds = hdr[4]
-    cmd_off = base + 32
-    symtab = None
-    export_info = None
-    function_starts = None
-    text_vmaddr = 0
-    text_vmsize = 0
-    for _ in range(ncmds):
-        if cmd_off + 8 > len(buf):
-            break
-        cmd, cmdsize = struct.unpack_from(endian + "II", buf, cmd_off)
-        if cmd == LC_SYMTAB:
-            symtab = struct.unpack_from(endian + "IIII", buf, cmd_off + 8)
-        elif cmd == LC_SEGMENT_64:
-            segname = buf[cmd_off + 8:cmd_off + 24].split(b"\0", 1)[0]
-            vmaddr, vmsize = struct.unpack_from(endian + "QQ", buf, cmd_off + 24)
-            if segname == b"__TEXT":
-                text_vmaddr = vmaddr
-                text_vmsize = vmsize
-        elif cmd in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY):
-            dyld = struct.unpack_from(endian + "IIIIIIIIII", buf, cmd_off + 8)
-            export_info = (dyld[8], dyld[9])
-        elif cmd == LC_FUNCTION_STARTS:
-            function_starts = struct.unpack_from(endian + "II", buf, cmd_off + 8)
-        if cmdsize < 8:
-            break
-        cmd_off += cmdsize
-
     out = {}
-    if export_info is not None:
-        export_off, export_size = export_info
+    if lc.export_trie is not None:
+        export_off, export_size = lc.export_trie
         out.update(
             _parse_export_trie(
                 buf,
                 base + export_off,
                 export_size,
-                image_base=text_vmaddr,
-                text_size=text_vmsize,
+                image_base=lc.text_vmaddr,
+                text_size=lc.text_vmsize,
             )
         )
 
     # Keep LC_SYMTAB as a supplement for ObjC/data symbols and older builds with
     # a small classic symbol table.
-    if symtab is not None:
-        symoff, nsyms, stroff, strsize = symtab
+    if lc.symtab is not None:
+        symoff, nsyms, stroff, strsize = lc.symtab
         symoff += base
         stroff += base
         strtab = buf[stroff:stroff + strsize]
-        entry_size = 16
-        limit = min(symoff + nsyms * entry_size, len(buf))
-        off = symoff
-        while off + entry_size <= limit:
-            n_strx, n_type, _n_sect, _n_desc, n_value = struct.unpack_from(
-                endian + "IBBHQ", buf, off
-            )
-            off += entry_size
+        entry = struct.Struct(endian + "IBBHQ")
+        limit = min(symoff + nsyms * entry.size, len(buf))
+        for n_strx, n_type, _n_sect, _n_desc, n_value in entry.iter_unpack(
+                buf[symoff:limit - (limit - symoff) % entry.size]):
             if (n_type & N_STAB) or (n_type & N_TYPE) != N_SECT or not n_value:
                 continue
             name = _read_cstr(strtab, n_strx)
             if name:
                 out.setdefault(n_value, name)
 
-    if function_starts is not None:
-        fs_off, fs_size = function_starts
-        starts = _parse_function_starts(buf, base + fs_off, fs_size, text_vmaddr)
+    if lc.function_starts is not None:
+        fs_off, fs_size = lc.function_starts
+        starts = _parse_function_starts(buf, base + fs_off, fs_size, lc.text_vmaddr)
         for i, addr in enumerate(starts):
             out.setdefault(addr, f"<redacted function {i}>")
 
     if not out:
         raise RuntimeError("native Mach-O symbol parser found no defined symbols")
-    named = [n for n in out.values() if n.startswith("_")]
-    if len(named) < 100:
+    named = sum(1 for n in out.values() if n.startswith("_"))
+    if named < 100:
         raise RuntimeError(
-            f"native Mach-O symbol parser found too few named symbols ({len(named)})"
+            f"native Mach-O symbol parser found too few named symbols ({named})"
         )
     return out
 
@@ -337,14 +379,16 @@ def _read_symbols_nm(path):
     return out
 
 
-def _read_symbols(path):
+def _read_symbols(path, buf, base, endian, lc):
     if os.environ.get("TLDUMP_USE_NM"):
         return _read_symbols_nm(path)
     try:
-        return _read_symbols_native(path)
+        return _read_symbols_native(buf, base, endian, lc)
     except Exception as native_error:
         if os.environ.get("TLDUMP_NO_NM_FALLBACK"):
             raise
+        print(f"[tldump] native symbol reader failed ({native_error}); "
+              f"falling back to {NM} (slow)", flush=True)
         try:
             return _read_symbols_nm(path)
         except Exception as nm_error:
@@ -354,50 +398,113 @@ def _read_symbols(path):
             ) from nm_error
 
 
+_I32 = struct.Struct("<i")
+_U16 = struct.Struct("<H")
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
+
+# DYLD_CHAINED_PTR_* formats
+_PTR_ARM64E = (1, 9, 12)           # arm64e, arm64e_userland, arm64e_userland24
+_PTR_OFFSET = (6, 9, 12)           # target is an image-base-relative offset
+
+
 class Macho:
     def __init__(self, path):
-        fat = lief.MachO.parse(path)
-        self.bin = fat.at(0) if hasattr(fat, "at") else fat
-        self._sym_by_ea = _read_symbols(path)  # ea -> mangled defined symbol
+        with open(path, "rb") as f:
+            self._buf = f.read()
+        self._base, endian = _macho_slice(self._buf)
+        if endian != "<":
+            raise RuntimeError("big-endian Mach-O is not supported")
+        lc = _LoadCommands(self._buf, self._base, endian)
+        self._lc = lc
+        self._sections = lc.sections
+        segs = sorted((s for s in lc.segments if s[1]), key=lambda s: s[0])
+        self._seg_va = [s[0] for s in segs]
+        self._segs = segs
+        self._image_base = lc.text_vmaddr
+        self._ptr_fmt = lc.pointer_format
+        self._sym_by_ea = _read_symbols(path, self._buf, self._base, endian, lc)
         self._starts = sorted(self._sym_by_ea)
+        self._ea_by_name = None
 
     # --- section access ---------------------------------------------------
     def section(self, name):
-        s = self.bin.get_section(name)
-        if s is None:
+        return self._sections.get(name)
+
+    # --- VA -> file offset ------------------------------------------------
+    def _off(self, va, n=1):
+        """File offset for [va, va+n) or None if not file-backed."""
+        i = bisect.bisect_right(self._seg_va, va) - 1
+        if i < 0:
             return None
-        return (int(s.virtual_address), int(s.virtual_address) + int(s.size))
+        vmaddr, _vmsize, fileoff, filesize, _ = self._segs[i]
+        rel = va - vmaddr
+        if rel < 0 or rel + n > filesize:
+            return None
+        return self._base + fileoff + rel
 
     # --- VA byte reads (mirror ida_bytes.get_bytes/get_byte) --------------
     def get_bytes(self, va, n):
-        try:
-            c = self.bin.get_content_from_virtual_address(int(va), int(n))
-        except Exception:
+        if n <= 0:
             return None
-        if c is None:
+        off = self._off(int(va), int(n))
+        if off is None:
             return None
-        b = bytes(c)
-        return b if len(b) == n else None
+        return self._buf[off:off + n]
 
     def get_byte(self, va):
-        b = self.get_bytes(va, 1)
-        return b[0] if b else 0
+        off = self._off(va)
+        return self._buf[off] if off is not None else 0
+
+    def _unpack(self, st, va):
+        off = self._off(va, st.size)
+        return st.unpack_from(self._buf, off)[0] if off is not None else 0
 
     def i32(self, va):
-        r = self.get_bytes(va, 4)
-        return struct.unpack("<i", r)[0] if r else 0
+        return self._unpack(_I32, va)
 
     def u16(self, va):
-        r = self.get_bytes(va, 2)
-        return struct.unpack("<H", r)[0] if r else 0
+        return self._unpack(_U16, va)
 
     def u32(self, va):
-        r = self.get_bytes(va, 4)
-        return struct.unpack("<I", r)[0] if r else 0
+        return self._unpack(_U32, va)
 
     def q(self, va):
-        r = self.get_bytes(va, 8)
-        return struct.unpack("<Q", r)[0] if r else 0
+        """Raw 8 bytes at va (no fixup decoding)."""
+        return self._unpack(_U64, va)
+
+    def ptr(self, va):
+        """Pointer stored at va, with chained fixups decoded.
+
+        Returns 0 for binds (imports from other images): their target is not in
+        this binary. On pre-chained-fixup builds the raw value is returned.
+        """
+        raw = self.q(va)
+        fmt = self._ptr_fmt
+        if fmt is None or raw == 0:
+            return raw
+        if fmt in _PTR_ARM64E:
+            auth, bind = raw >> 63, (raw >> 62) & 1
+            if bind:
+                return 0
+            target = raw & 0xFFFFFFFF if auth else raw & ((1 << 43) - 1)
+        else:                                # DYLD_CHAINED_PTR_64 / 64_OFFSET
+            if raw >> 63:
+                return 0
+            target = (raw & ((1 << 36) - 1)) | (((raw >> 36) & 0xFF) << 56)
+        if fmt in _PTR_OFFSET or (target < self._image_base):
+            target += self._image_base
+        return target
+
+    def cstr(self, va, limit=512):
+        """NUL-terminated UTF-8 string at va (at most `limit` bytes)."""
+        off = self._off(va)
+        if off is None:
+            return None
+        end = self._buf.find(b"\0", off, off + limit)
+        if end < 0:
+            end = off + limit
+        return self._buf[off:end].decode("utf-8", "replace")
 
     # --- symbols (mirror idautils.Functions + get_func_name) --------------
     def symbols(self):
@@ -408,10 +515,11 @@ class Macho:
         return self._sym_by_ea.get(ea)
 
     def ea_of(self, mangled):
-        for ea, n in self._sym_by_ea.items():
-            if n == mangled:
-                return ea
-        return None
+        if self._ea_by_name is None:
+            self._ea_by_name = {}
+            for ea, n in self._sym_by_ea.items():
+                self._ea_by_name.setdefault(n, ea)
+        return self._ea_by_name.get(mangled)
 
     def func_start(self, ea):
         """Largest symbol start <= ea (approx of ida_funcs.get_func().start_ea)."""

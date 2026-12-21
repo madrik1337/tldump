@@ -185,9 +185,7 @@ verify_install() {
   log "verifying Python deps"
   "$VENV_DIR/bin/python" - <<'PY'
 import capstone
-import lief
 print(f"capstone {capstone.__version__}")
-print(f"lief {lief.__version__}")
 PY
   log "verifying tools"
   "$VENV_DIR/bin/python" - <<'PY'

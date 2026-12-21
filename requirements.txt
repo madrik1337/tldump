@@ -8,4 +8,3 @@
 # and the required system/toolchain dependencies in one go.
 
 capstone==5.0.7
-lief==0.17.6

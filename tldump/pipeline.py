@@ -1,4 +1,11 @@
-"""Standalone pipeline: extract (LIEF/capstone) -> baseline -> render."""
+"""Standalone pipeline: Mach-O -> layer -> baseline -> schema -> render.
+
+Two schema sources, tried in order:
+  1. the embedded TLS1 schema table (Telegram iOS 13.x+; complete and
+     CRC-verified, see tlschema.py)
+  2. the legacy symbol-driven extraction (older builds that still export the
+     TelegramApi Swift symbols: demangle + disassemble parse_* functions)
+"""
 import json
 import os
 import time
@@ -8,6 +15,8 @@ from .macho import Macho
 from .demangle import demangle_all
 from .baseline import resolve_baseline
 from .render import render_best_effort, render_merged
+from . import tlschema
+from .render_table import write_outputs
 
 
 def run_pipeline(bin_path, out_dir=None, baseline_tl=None, auto_download=True,
@@ -40,6 +49,22 @@ def run_pipeline(bin_path, out_dir=None, baseline_tl=None, auto_download=True,
         t = time.time()
         baseline_tl = resolve_baseline(out_dir, layer, auto_download=auto_download)
         print(f"[tldump] baseline resolve: {time.time()-t:.2f}s", flush=True)
+
+    t = time.time()
+    blob = None if os.environ.get("TLDUMP_FORCE_LEGACY") else tlschema.find_schema_blob(m)
+    if blob is not None:
+        st, defs, failures = tlschema.decode(blob)
+        print(f"[tldump] schema table: {len(st.ctors)} ctors, {len(st.funcs)} methods, "
+              f"{len(defs)} CRC-verified, {len(failures)} unverified "
+              f"({time.time()-t:.2f}s)", flush=True)
+        if reference_tl:
+            print("[tldump] note: --reference-tl is ignored for schema-table builds "
+                  "(names come from the binary)", flush=True)
+        tl_path = write_outputs(layer, st, defs, failures, baseline_tl, out_dir)
+        print(f"[tldump] TOTAL {time.time()-t_total:.2f}s -> {tl_path}", flush=True)
+        return tl_path
+    print("[tldump] no embedded schema table; using legacy symbol-driven extraction",
+          flush=True)
 
     # one demangle pass for every symbol; reused by stages 2/3/4b and magics
     t = time.time()
